@@ -486,15 +486,17 @@ combined.CheckMesh();
 
 输出包括：
 
-- isolated points；
-- isolated edges；
+- isolated points：没有被任何边使用，或只属于一条边的点；
+- isolated edges：没有被任何单元（cell）引用的边，即 `edgeCount == 0`；
 - negative Jacobi elements。
 
-其中仅被一个单元使用的边就是外露边界，所以 isolated edges 的数量通常等于物理边界边数，不要求为零。真正需要重点关注的是：
+注意：只被一个单元使用的边是正常的外露边界，不会计入 isolated edges。需要重点关注的是：
 
 - isolated points 应为 0；
-- negative Jacobi elements 应为 0；
-- isolated edges 应与预期的所有边界分段数一致。
+- isolated edges 应为 0；
+- negative Jacobi elements 应为 0。
+
+另外，提取边界时如果遇到非流形边（被超过两个单元共用），或某个边界点关联的边界边数不是 2，`extractBoundaryPoints()`/`ResetBndPts()` 会抛出 `std::runtime_error`；`loadFromMsh()`/`loadFromXml()` 内部会将其转换为非零返回码。遇到这类报错时应先修复网格拓扑。
 
 `loadFromMsh()` 和 `loadFromXml()` 内部会调用 `FixMesh()` 修正负方向单元，但最终合并后仍应再次检查。
 
