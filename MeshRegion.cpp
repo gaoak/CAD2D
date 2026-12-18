@@ -7,7 +7,10 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 MeshRegion::MeshRegion(std::string name, double tolerance) {
@@ -86,18 +89,22 @@ std::vector<double> MeshRegion::intersection(std::vector<double> l0,
 int MeshRegion::loadFromXml(std::string filename, std::string bodytype) {
   std::map<int, int> ptsmap, edgemap;
   tinyxml2::XMLDocument doc;
-  doc.LoadFile(filename.c_str());
-  XmlLoadModifyPts(doc, bodytype, ptsmap);
-  XmlLoadEdge(doc, ptsmap, edgemap);
-  XmlLoadElement(doc, edgemap);
-  // rebuild mesh
-  ResetBndPts();
-  FixMesh();
-  rebuildEdgesIndex();
-  return 0;
+  if (doc.LoadFile(filename.c_str()) != tinyxml2::XML_SUCCESS)
+    return -1;
+  auto root = doc.FirstChildElement("NEKTAR");
+  auto geometry = root ? root->FirstChildElement("GEOMETRY") : nullptr;
+  if (!geometry || !geometry->FirstChildElement("VERTEX") ||
+      !geometry->FirstChildElement("EDGE") || !geometry->FirstChildElement("ELEMENT"))
+    return -2;
+  MeshRegion mesh(m_name, m_tolerance);
+  if (!mesh.XmlLoadModifyPts(doc, bodytype, ptsmap) ||
+      !mesh.XmlLoadEdge(doc, ptsmap, edgemap) ||
+      !mesh.XmlLoadElement(doc, edgemap))
+    return -3;
+  return finishImport(mesh);
 }
 
-void MeshRegion::XmlLoadModifyPts(tinyxml2::XMLDocument &doc,
+bool MeshRegion::XmlLoadModifyPts(tinyxml2::XMLDocument &doc,
                                   std::string bodytype,
                                   std::map<int, int> &ptsmap) {
   tinyxml2::XMLElement *ptsEle = doc.FirstChildElement("NEKTAR")
@@ -105,20 +112,27 @@ void MeshRegion::XmlLoadModifyPts(tinyxml2::XMLDocument &doc,
                                      ->FirstChildElement("VERTEX")
                                      ->FirstChildElement();
   while (ptsEle != nullptr) {
+    if (!ptsEle->GetText())
+      return false;
     int id = ptsEle->IntAttribute("ID");
     const char *pstr = ptsEle->GetText();
     std::vector<double> p;
-    ptsmap[id] = m_pts.size();
+    if (!ptsmap.emplace(id, m_pts.size()).second)
+      return false;
     parserDouble(pstr, p);
+    if (p.size() < 2)
+      return false;
+    p.resize(3);
     p[2] = 0.;
     m_pts.push_back(p);
     ptsEle = ptsEle->NextSiblingElement();
     if (ptsEle == nullptr)
       std::cout << "read pts " << m_pts.size() << std::endl;
   }
+  return !m_pts.empty();
 }
 
-void MeshRegion::XmlLoadEdge(tinyxml2::XMLDocument &doc,
+bool MeshRegion::XmlLoadEdge(tinyxml2::XMLDocument &doc,
                              std::map<int, int> &ptsmap,
                              std::map<int, int> &edgemap) {
   tinyxml2::XMLElement *edgeEle = doc.FirstChildElement("NEKTAR")
@@ -126,11 +140,16 @@ void MeshRegion::XmlLoadEdge(tinyxml2::XMLDocument &doc,
                                       ->FirstChildElement("EDGE")
                                       ->FirstChildElement();
   while (edgeEle != nullptr) {
+    if (!edgeEle->GetText())
+      return false;
     int id = edgeEle->IntAttribute("ID");
     const char *estr = edgeEle->GetText();
     std::vector<int> e;
     parserUInt(estr, e);
-    edgemap[id] = m_edges.size();
+    if (e.size() != 2 || e[0] == e[1] || !ptsmap.count(e[0]) || !ptsmap.count(e[1]))
+      return false;
+    if (!edgemap.emplace(id, m_edges.size()).second)
+      return false;
     for (size_t i = 0; i < e.size(); ++i) {
       e[i] = ptsmap[e[i]];
     }
@@ -139,20 +158,26 @@ void MeshRegion::XmlLoadEdge(tinyxml2::XMLDocument &doc,
     if (edgeEle == nullptr)
       std::cout << "read edge " << m_edges.size() << std::endl;
   }
+  return !m_edges.empty();
 }
 
-void MeshRegion::XmlLoadElement(tinyxml2::XMLDocument &doc,
+bool MeshRegion::XmlLoadElement(tinyxml2::XMLDocument &doc,
                                 std::map<int, int> &edgemap) {
   tinyxml2::XMLElement *faceEle = doc.FirstChildElement("NEKTAR")
                                       ->FirstChildElement("GEOMETRY")
                                       ->FirstChildElement("ELEMENT")
                                       ->FirstChildElement();
   while (faceEle != nullptr) {
-    int id = faceEle->IntAttribute("ID");
+    if (!faceEle->GetText())
+      return false;
     const char *fstr = faceEle->GetText();
     std::vector<int> f;
     parserUInt(fstr, f);
+    if (f.size() != 3 && f.size() != 4)
+      return false;
     for (size_t i = 0; i < f.size(); ++i) {
+      if (!edgemap.count(f[i]))
+        return false;
       f[i] = edgemap[f[i]];
     }
     m_cells.push_back(f);
@@ -160,13 +185,14 @@ void MeshRegion::XmlLoadElement(tinyxml2::XMLDocument &doc,
     if (faceEle == nullptr)
       std::cout << "read face " << m_cells.size() << std::endl;
   }
+  return !m_cells.empty();
 }
 
 int MeshRegion::loadFromMsh(std::string filename, double maxInnerAngle) {
   std::ifstream inxml(filename.c_str());
   if (!inxml.is_open())
     return -1;
-  char buffer[LINEBUFFERSIZE];
+  MeshRegion mesh(m_name, m_tolerance);
   bool msh41 = false;
   std::string section;
   while (std::getline(inxml, section)) {
@@ -182,34 +208,46 @@ int MeshRegion::loadFromMsh(std::string filename, double maxInnerAngle) {
         return -2;
     } else if (section == "$Nodes") {
       if (msh41) {
-        if (!loadNodes41(inxml))
+        if (!mesh.loadNodes41(inxml))
           return -3;
       } else {
         int nNode;
         if (!(inxml >> nNode))
           return -3;
         inxml.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-        loadNode(inxml, nNode, buffer);
+        if (!mesh.loadNode(inxml, nNode))
+          return -3;
       }
     } else if (section == "$Elements") {
       if (msh41) {
-        if (!loadElements41(inxml, maxInnerAngle))
+        if (!mesh.loadElements41(inxml, maxInnerAngle))
           return -3;
       } else {
         int nElem;
         if (!(inxml >> nElem))
           return -3;
         inxml.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-        loadElements(inxml, nElem, buffer, {QUADELEMENT, TRIGELEMENT},
-                     maxInnerAngle);
+        if (!mesh.loadElements(inxml, nElem, maxInnerAngle))
+          return -3;
       }
     }
   }
-  if (m_cells.empty())
+  if (mesh.m_cells.empty() || inxml.bad())
     return -3;
-  ResetBndPts();
-  FixMesh();
-  rebuildEdgesIndex();
+  return finishImport(mesh);
+}
+
+int MeshRegion::finishImport(MeshRegion &mesh) {
+  try {
+    mesh.ResetBndPts();
+  } catch (const std::runtime_error &error) {
+    std::cerr << error.what() << std::endl;
+    return -3;
+  }
+  mesh.FixMesh();
+  mesh.rebuildEdgesIndex();
+  // Only replace the current mesh after a successful import.
+  *this = std::move(mesh);
   return 0;
 }
 
@@ -264,18 +302,8 @@ bool MeshRegion::loadElements41(std::istream &in, double maxInnerAngle) {
         in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
         continue;
       }
-      // Match the vertex order used by the MSH2 reader.
-      std::vector<int> points(type == TRIGELEMENT ? 3 : 4);
-      for (auto it = points.rbegin(); it != points.rend(); ++it) {
-        long long tag;
-        if (!(in >> tag))
-          return false;
-        auto node = m_pIDf2s.find(tag);
-        if (node == m_pIDf2s.end())
-          return false;
-        *it = node->second;
-      }
-      AddSplitElemens(points, maxInnerAngle);
+      if (!loadCell(in, type, maxInnerAngle))
+        return false;
     }
   }
   std::string end;
@@ -293,41 +321,57 @@ int MeshRegion::ResetBndPts() {
   return 0;
 }
 
-int MeshRegion::loadNode(std::ifstream &inxml, int N, char buffer[]) {
-  for (int i = 0; i < N; ++i) {
-    inxml.getline(buffer, LINEBUFFERSIZE);
+bool MeshRegion::loadNode(std::istream &in, int count) {
+  for (int i = 0; i < count; ++i) {
+    long long tag;
     double x, y, z;
-    int ip;
-    sscanf(buffer, "%d%lf%lf%lf", &ip, &x, &y, &z);
-    m_pIDf2s[ip] = i;
-    std::vector<double> p;
-    p.push_back(x);
-    p.push_back(y);
-    m_pts.push_back(p);
+    if (!(in >> tag >> x >> y >> z) || tag <= 0 ||
+        !m_pIDf2s.emplace(tag, m_pts.size()).second)
+      return false;
+    m_pts.push_back({x, y});
   }
-  return 0;
+  std::string end;
+  return count >= 0 && (in >> end) && end == "$EndNodes";
 }
 
-int MeshRegion::loadElements(std::ifstream &inxml, int N, char buffer[],
-                             std::set<int> types, double maxInnerAngle) {
-  for (int i = 0; i < N; ++i) {
-    inxml.getline(buffer, LINEBUFFERSIZE);
-    int elemType = 0, ntag = 0, ie = 0;
-    int val[10];
-    sscanf(buffer, "%d%d%d", &ie, &elemType, &ntag);
-    if (types.find(elemType) != types.end()) {
-      sscanf(buffer, "%d%d%d%d%d%d%d%d%d", val, val + 1, val + 2, val + 3,
-             val + 4, val + 5, val + 6, val + 7, val + 8);
-    } else {
+bool MeshRegion::loadElements(std::istream &in, int count, double maxInnerAngle) {
+  std::string line;
+  for (int i = 0; i < count; ++i) {
+    if (!std::getline(in, line))
+      return false;
+    std::istringstream row(line);
+    long long id, tag;
+    int type, nTags;
+    if (!(row >> id >> type >> nTags) || nTags < 0)
+      return false;
+    if (type != TRIGELEMENT && type != QUADELEMENT)
       continue;
-    }
-    std::vector<int> pointseries;
-    for (int j = ntag + 3 + elemType; j >= ntag + 3; --j) {
-      pointseries.push_back(m_pIDf2s[val[j]]);
-    }
-    AddSplitElemens(pointseries, maxInnerAngle);
+    // Partitioned MSH2 elements can have more than two tags.
+    for (int j = 0; j < nTags; ++j)
+      if (!(row >> tag))
+        return false;
+    if (!loadCell(row, type, maxInnerAngle))
+      return false;
   }
-  return 0;
+  std::string end;
+  return count >= 0 && (in >> end) && end == "$EndElements";
+}
+
+bool MeshRegion::loadCell(std::istream &in, int type, double maxInnerAngle) {
+  std::vector<int> points(type == TRIGELEMENT ? 3 : 4);
+  for (auto it = points.rbegin(); it != points.rend(); ++it) {
+    long long tag;
+    if (!(in >> tag))
+      return false;
+    auto node = m_pIDf2s.find(tag);
+    if (node == m_pIDf2s.end())
+      return false;
+    *it = node->second;
+  }
+  if (std::set<int>(points.begin(), points.end()).size() != points.size())
+    return false;
+  AddSplitElemens(points, maxInnerAngle);
+  return true;
 }
 
 void MeshRegion::CalculateCosAngle(std::vector<int> pts,
@@ -410,11 +454,11 @@ bool MeshRegion::consistancyCheck(MeshRegion m) {
   std::vector<std::vector<int>> pts = m.extractBoundaryPoints();
   for (int i = 0; i < pts.size(); ++i) {
     bool exist = pointIsExist(m.m_pts[pts[i][0]], tmp);
-    for (int j = 1; j < pts.size(); ++j)
+    for (int j = 1; j < pts[i].size(); ++j)
       if (exist != pointIsExist(m.m_pts[pts[i][j]], tmp)) {
         std::cout << "Error: between regions " << m_name << " and " << m.m_name
-                  << ", mismatch points (" << m.m_pts[pts[i][0]][0] << ", "
-                  << m.m_pts[pts[i][0]][1] << "),\n";
+                  << ", mismatch points (" << m.m_pts[pts[i][j]][0] << ", "
+                  << m.m_pts[pts[i][j]][1] << "),\n";
         return false;
       }
   }
@@ -466,7 +510,7 @@ std::vector<std::vector<int>> MeshRegion::extractBoundaryPoints() {
   std::vector<int> edgeCount(m_edges.size(), 0);
   for (int i = 0; i < m_cells.size(); ++i) {
     for (int k = 0; k < m_cells[i].size(); ++k) {
-      edgeCount[m_cells[i][k]] += 1;
+      edgeCount.at(m_cells[i][k]) += 1;
     }
   }
   std::map<int, std::vector<int>> ptsToUnSharedEdges;
@@ -478,19 +522,19 @@ std::vector<std::vector<int>> MeshRegion::extractBoundaryPoints() {
       pts.insert(m_edges[i][0]);
       pts.insert(m_edges[i][1]);
     } else {
-      if (edgeCount[i] != 2)
+      if (edgeCount[i] > 2)
+        throw std::runtime_error(m_name + ": non-manifold edge " + std::to_string(i));
+      if (edgeCount[i] == 0)
         std::cout << "Warning: in region " << m_name << ", edge " << i
                   << ", times used by cells " << edgeCount[i] << std::endl;
     }
   }
   for (auto it = ptsToUnSharedEdges.begin(); it != ptsToUnSharedEdges.end();
        ++it) {
-    if (it->second.size() != 2) {
-      std::cout << "Warning: in region" << m_name << ", pts " << (it->first)
-                << ", = (" << m_pts[(it->first)][0] << ", "
-                << m_pts[(it->first)][1] << "), on edge " << it->second[0]
-                << "only used once." << std::endl;
-    }
+    if (it->second.size() != 2)
+      throw std::runtime_error(m_name + ": expected two boundary edges at point " +
+                               std::to_string(it->first) + ", found " +
+                               std::to_string(it->second.size()));
   }
   // std::cout << "Extract " << pts.size() << " points on the boundary in region
   // " << m_name << std::endl;
@@ -556,38 +600,27 @@ int MeshRegion::pointIsExist(std::vector<double> p, int &pId) {
 
 void MeshRegion::CheckMesh(double angle) {
   // check points
-  std::map<int, int> ptsc;
+  std::vector<int> ptsc(m_pts.size(), 0);
   for (size_t i = 0; i < m_edges.size(); ++i) {
     std::vector<int> e = m_edges[i];
-    ptsc[e[0]] += 1;
-    ptsc[e[1]] += 1;
+    ++ptsc.at(e[0]);
+    ++ptsc.at(e[1]);
   }
   int isolatePoints = 0;
-  for (auto it = ptsc.begin(); it != ptsc.end(); ++it) {
-    if (it->second == 1) {
+  for (size_t i = 0; i < ptsc.size(); ++i) {
+    if (ptsc[i] < 2) {
       std::cout << "error:" << m_name << " isolate point found ("
-                << m_pts[it->first][0] << "," << m_pts[it->first][1] << ","
-                << m_pts[it->first][2] << ")\n";
+                << m_pts[i][0] << "," << m_pts[i][1] << ")\n";
       ++isolatePoints;
     }
   }
   // check edge
-  std::map<int, int> edgec;
-  char type;
-  std::vector<int> edges;
-  for (size_t i = 0; i < m_cells.size(); ++i) {
-    for (auto e : m_cells[i]) {
-      edgec[e] += 1;
-    }
-  }
-  int isolateEdges = 0;
-  for (auto it = edgec.begin(); it != edgec.end(); ++it) {
-    if (it->second == 1) {
-      // std::cout << "error:" << m_name << " isolate edge found edge[" <<
-      // it->first << "]\n";
-      ++isolateEdges;
-    }
-  }
+  std::vector<int> edgec(m_edges.size(), 0);
+  for (const auto &cell : m_cells)
+    for (int e : cell)
+      ++edgec.at(e);
+  // A boundary edge has one incident cell. Only unused edges are isolated.
+  int isolateEdges = std::count(edgec.begin(), edgec.end(), 0);
   // check boundary definition
   int negJac = 0;
   for (size_t i = 0; i < m_cells.size(); ++i) {
@@ -611,6 +644,8 @@ void MeshRegion::CheckMesh(double angle) {
 }
 
 int MeshRegion::AddElement(std::vector<std::vector<double>> pts) {
+  if (m_edgesIndex.size() != m_edges.size())
+    rebuildEdgesIndex();
   // merge points
   std::map<int, int> ptsMap;
   for (unsigned int i = 0; i < pts.size(); ++i) {
@@ -801,7 +836,7 @@ std::vector<std::vector<int>> MeshRegion::splitBoundaryPts(double angle) {
 
 std::vector<std::vector<int>>
 MeshRegion::splitBoundaryPts(std::vector<std::vector<int>> &allbndpts,
-                             double angle) {
+                             double angle, bool closeLoops) {
   std::vector<std::vector<int>> res;
   double sinangle = sin(angle);
   for (auto &bnd : allbndpts) {
@@ -831,6 +866,8 @@ MeshRegion::splitBoundaryPts(std::vector<std::vector<int>> &allbndpts,
       res.push_back(bn);
     } else {
       res.push_back(bnd);
+      if (closeLoops)
+        res.back().push_back(bnd.front());
     }
   }
   return res;

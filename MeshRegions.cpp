@@ -94,32 +94,16 @@ int MeshRegions::outCOMPO(std::string filename, std::vector<int> compsi) {
   int NUMMODES = 4, NUMPOINT = 5;
   // sort
   sortCellFromQtoT();
-  std::vector<int> comps;
-  std::set<int> compsSet;
-  for (int i = 0; i < compsi.size(); ++i) {
-    if (compsSet.find(compsi[i]) == compsSet.end()) {
-      comps.push_back(compsi[i]);
-      compsSet.insert(compsi[i]);
-    }
-  }
-  if (comps[0] != 0)
-    comps.push_back(0);
-  if (comps[comps.size() - 1] != m_cells.size())
-    comps.push_back(m_cells.size());
+  std::set<int> compsSet(compsi.begin(), compsi.end());
+  compsSet.insert(0);
+  compsSet.insert(m_cells.size());
   int NTs = 0;
   for (NTs = 0; NTs < m_cells.size(); ++NTs) {
     if (m_cells[NTs].size() == 3)
       break;
   }
-  bool toAdd = true;
-  for (int i = 0; i < comps.size(); ++i) {
-    if (comps[i] == NTs)
-      toAdd = false;
-  }
-  if (toAdd) {
-    comps.push_back(NTs);
-    std::sort(comps.begin(), comps.end());
-  }
+  compsSet.insert(NTs);
+  std::vector<int> comps(compsSet.begin(), compsSet.end());
   //
   // composite
   //
@@ -129,11 +113,9 @@ int MeshRegions::outCOMPO(std::string filename, std::vector<int> compsi) {
   findAllBoundaryEdges();
   std::set<int> allbndEdges = m_allBoundaryEdges;
   // output boundary
-  int bndEdgeNumber = 0;
   int bndIDMax = 0;
   for (int i = 0; i < 99; ++i) {
-    if (m_boundary.find(i) != m_boundary.end()) {
-      bndEdgeNumber += m_boundary[i].size();
+    if (m_boundary.find(i) != m_boundary.end() && !m_boundary[i].empty()) {
       for (unsigned int j = 0; j < m_boundary[i].size(); j++) {
         if (m_allBoundaryEdges.find(m_boundary[i][j]) ==
             m_allBoundaryEdges.end()) {
@@ -153,7 +135,7 @@ int MeshRegions::outCOMPO(std::string filename, std::vector<int> compsi) {
       ++bndIDMax;
     }
   }
-  if (bndEdgeNumber != m_allBoundaryEdges.size() && allbndEdges.size()) {
+  if (!allbndEdges.empty()) {
     std::cout << "warning: in region " << m_name
               << ", boudnary condition incomplete C[" << bndIDMax << "]"
               << std::endl;
@@ -373,17 +355,19 @@ int MeshRegions::defineBoundary(void *edgeFun, int N, int bndID, int Ncurve,
       std::cout << "error points 1(" << p1[0] << "," << p1[1]
                 << ") not found on boundary " << bndID << std::endl;
       m_boundarydefinitionStats[bndID] = -1;
+      return -1;
     }
     std::set<int> es;
     es.insert(id0);
     es.insert(id1);
-    int eId;
-    if (m_edgesIndex.find(es) == m_edgesIndex.end()) {
+    auto edge = m_edgesIndex.find(es);
+    if (edge == m_edgesIndex.end()) {
       std::cout << "error Edge (" << id0 << "---" << id1
                 << ") not found on boundary " << bndID << std::endl;
       m_boundarydefinitionStats[bndID] = -1;
+      return -1;
     }
-    eId = m_edgesIndex[es];
+    int eId = edge->second;
     double edgeDirec = 1.;
     std::vector<double> pe0 = m_pts[m_edges[eId][0]];
     if (0.5 * fabs(pe0[0] - p0[0]) + 0.5 * fabs(pe0[1] - p0[1]) > m_tolerance)
@@ -422,7 +406,8 @@ int MeshRegions::defineBoundary(void *edgeFun, int N, int bndID, int Ncurve,
 // condition function defines a boundary (only picking up one boundary uniquely)
 // can be call additively
 int MeshRegions::defineBoundary(std::map<int, void *> edgeFuns, double angle) {
-  std::vector<std::vector<int>> allbndpts = splitBoundaryPts(angle);
+  auto loops = extractBoundaryPoints();
+  auto allbndpts = splitBoundaryPts(loops, angle, true);
   // reorder boundary points to ensure periodic boundary condition
   for (auto &bnd : allbndpts) {
     int ps = bnd[0], pe = bnd[bnd.size() - 1];
@@ -447,8 +432,9 @@ int MeshRegions::defineBoundary(std::map<int, void *> edgeFuns, double angle) {
           if (m_boundary.find(bndID) == m_boundary.end()) {
             m_boundary[bndID] = std::vector<int>();
           }
-          for (int k = 0; k < allbndpts[i].size(); ++k) {
-            int k1 = (k + 1) % allbndpts[i].size();
+          // Only unsplit loops repeat the first point at the end.
+          for (int k = 0; k + 1 < allbndpts[i].size(); ++k) {
+            int k1 = k + 1;
             std::set<int> es;
             es.insert(allbndpts[i][k]);
             es.insert(allbndpts[i][k1]);
@@ -470,6 +456,7 @@ int MeshRegions::defineBoundary(std::map<int, void *> edgeFuns, double angle) {
 int MeshRegions::defineCurvedBoundary(int bid, void *edgeFun) {
   if (m_boundary.find(bid) == m_boundary.end()) {
     std::cout << "error boundary (" << bid << ") not found." << std::endl;
+    return -1;
   }
   std::vector<std::vector<double>> (*edgeFunction)(std::vector<double>&, std::vector<double>&) = (std::vector<std::vector<double>>(*)(std::vector<double>&, std::vector<double>&)) edgeFun;
   for(auto eId: m_boundary[bid]) {
