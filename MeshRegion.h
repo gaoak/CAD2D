@@ -52,6 +52,8 @@ private:
   void XmlLoadModifyPts(tinyxml2::XMLDocument &doc, std::string bodytype, std::map<int, int> &ptsmap);
   void XmlLoadEdge(tinyxml2::XMLDocument &doc, std::map<int, int> &ptsmap, std::map<int, int> &edgemap);
   void XmlLoadElement(tinyxml2::XMLDocument &doc, std::map<int, int> &edgemap);
+  bool loadNodes41(std::istream &in);
+  bool loadElements41(std::istream &in, double maxInnerAngle);
   int loadNode(std::ifstream &inxml, int N, char buffer[]);
   int loadElements(std::ifstream &inxml, int N, char buffer[],
                    std::set<int> types, double maxInnerAngle);
@@ -62,6 +64,6 @@ private:
   double ElementArea(int index);
   std::vector<std::vector<int>>
   splitBoundaryPts(std::vector<std::vector<int>> &allbndpts, double angle);
-  std::map<int, int> m_pIDf2s;
+  std::map<long long, int> m_pIDf2s;
 };
 #endif // MESHREGION_H

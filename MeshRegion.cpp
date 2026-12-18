@@ -167,40 +167,119 @@ int MeshRegion::loadFromMsh(std::string filename, double maxInnerAngle) {
   if (!inxml.is_open())
     return -1;
   char buffer[LINEBUFFERSIZE];
-  std::string strNode("$Nodes");
-  std::string strElem("$Elements");
-  std::string strVers("$MeshFormat");
-  inxml.getline(buffer, LINEBUFFERSIZE);
-  while (!inxml.eof()) {
-    if (strNode.compare(buffer) == 0) {
-      inxml.getline(buffer, LINEBUFFERSIZE);
-      int nNode = 0;
-      std::sscanf(buffer, "%d", &nNode);
-      loadNode(inxml, nNode, buffer);
-    }
-    if (strElem.compare(buffer) == 0) {
-      inxml.getline(buffer, LINEBUFFERSIZE);
-      int nElem = 0;
-      std::sscanf(buffer, "%d", &nElem);
-      std::set<int> elemtypes;
-      elemtypes.insert(QUADELEMENT);
-      elemtypes.insert(TRIGELEMENT);
-      loadElements(inxml, nElem, buffer, elemtypes, maxInnerAngle);
-    }
-    if (strVers.compare(buffer) == 0) {
-      inxml.getline(buffer, LINEBUFFERSIZE);
-      if (buffer[0] > '3') {
-        std::cout << "Error: in region " << m_name << ", version too high "
-                  << std::endl;
+  bool msh41 = false;
+  std::string section;
+  while (std::getline(inxml, section)) {
+    if (!section.empty() && section.back() == '\r')
+      section.pop_back();
+    if (section == "$MeshFormat") {
+      std::string version;
+      int binary, dataSize;
+      if (!(inxml >> version >> binary >> dataSize) || binary != 0)
         return -2;
+      msh41 = version == "4.1";
+      if (!msh41 && version[0] > '3')
+        return -2;
+    } else if (section == "$Nodes") {
+      if (msh41) {
+        if (!loadNodes41(inxml))
+          return -3;
+      } else {
+        int nNode;
+        if (!(inxml >> nNode))
+          return -3;
+        inxml.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        loadNode(inxml, nNode, buffer);
+      }
+    } else if (section == "$Elements") {
+      if (msh41) {
+        if (!loadElements41(inxml, maxInnerAngle))
+          return -3;
+      } else {
+        int nElem;
+        if (!(inxml >> nElem))
+          return -3;
+        inxml.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        loadElements(inxml, nElem, buffer, {QUADELEMENT, TRIGELEMENT},
+                     maxInnerAngle);
       }
     }
-    inxml.getline(buffer, LINEBUFFERSIZE);
   }
+  if (m_cells.empty())
+    return -3;
   ResetBndPts();
   FixMesh();
   rebuildEdgesIndex();
   return 0;
+}
+
+bool MeshRegion::loadNodes41(std::istream &in) {
+  int blocks, remaining;
+  long long minTag, maxTag;
+  if (!(in >> blocks >> remaining >> minTag >> maxTag) || blocks < 0)
+    return false;
+  for (int b = 0; b < blocks; ++b) {
+    int dim, entity, parametric, count;
+    if (!(in >> dim >> entity >> parametric >> count) || dim < 0 || dim > 3 ||
+        count < 0 || count > remaining)
+      return false;
+    remaining -= count;
+    // Each block lists all node tags before the coordinates in the same order.
+    const int first = m_pts.size();
+    for (int i = 0; i < count; ++i) {
+      long long tag;
+      if (!(in >> tag) || tag <= 0 || !m_pIDf2s.emplace(tag, first + i).second)
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+      double x, y, z, param;
+      if (!(in >> x >> y >> z))
+        return false;
+      if (parametric)
+        for (int k = 0; k < dim; ++k)
+          if (!(in >> param))
+            return false;
+      m_pts.push_back({x, y});
+    }
+  }
+  std::string end;
+  return remaining == 0 && (in >> end) && end == "$EndNodes";
+}
+
+bool MeshRegion::loadElements41(std::istream &in, double maxInnerAngle) {
+  int blocks, remaining;
+  long long minTag, maxTag;
+  if (!(in >> blocks >> remaining >> minTag >> maxTag) || blocks < 0)
+    return false;
+  for (int b = 0; b < blocks; ++b) {
+    int dim, entity, type, count;
+    if (!(in >> dim >> entity >> type >> count) || count < 0 || count > remaining)
+      return false;
+    remaining -= count;
+    for (int i = 0; i < count; ++i) {
+      long long elementTag;
+      if (!(in >> elementTag))
+        return false;
+      if (dim != 2 || (type != TRIGELEMENT && type != QUADELEMENT)) {
+        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        continue;
+      }
+      // Match the vertex order used by the MSH2 reader.
+      std::vector<int> points(type == TRIGELEMENT ? 3 : 4);
+      for (auto it = points.rbegin(); it != points.rend(); ++it) {
+        long long tag;
+        if (!(in >> tag))
+          return false;
+        auto node = m_pIDf2s.find(tag);
+        if (node == m_pIDf2s.end())
+          return false;
+        *it = node->second;
+      }
+      AddSplitElemens(points, maxInnerAngle);
+    }
+  }
+  std::string end;
+  return remaining == 0 && (in >> end) && end == "$EndElements";
 }
 
 int MeshRegion::ResetBndPts() {

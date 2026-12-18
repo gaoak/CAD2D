@@ -29,7 +29,7 @@ Gmsh MSH ----> MeshRegion -----+----> MeshRegions
 ```text
 生成边界层
   -> 从边界层的实际外边界节点输出 core.geo
-  -> Gmsh 生成 MSH2 核心网格并尽量重组为四边形
+  -> Gmsh 生成 MSH 2.2 或 4.1 核心网格并尽量重组为四边形
   -> loadFromMsh 导入核心网格
   -> 检查接口节点完全一致
   -> AddRegion 合并
@@ -354,17 +354,17 @@ Mesh.CharacteristicLengthMin = coreMeshSize;
 Mesh.CharacteristicLengthMax = coreMeshSize;
 Mesh.Algorithm = 5;
 Mesh.RecombinationAlgorithm = 1;
-Mesh.MshFileVersion = 2.2;
+Mesh.Binary = 0;
 ```
 
 `outGeo()` 已经写入 `Recombine Surface`。Blossom 重组允许保留少量未合并的三角形，通常比强制得到全四边形更稳健。
 
 ### 8.3 Gmsh 版本和格式
 
-当前 `loadFromMsh()` 是面向传统 ASCII MSH 的简单解析器。建议明确使用 MSH2：
+`loadFromMsh()` 根据文件头自动识别 ASCII MSH 2.2 和 4.1。Gmsh 2.14 和 4.15 均可直接用默认格式生成网格。如果 GEO 中指定了 `Mesh.MshFileVersion = 2.2;`，请删除该行以使用 4.15 的默认格式。
 
 ```bash
-gmsh core.geo -2 -algo del2d -format msh2 -o core.msh
+gmsh core.geo -2 -algo del2d -o core.msh
 ```
 
 解析器只导入：
@@ -372,7 +372,7 @@ gmsh core.geo -2 -algo del2d -format msh2 -o core.msh
 - Gmsh 类型 2：三角形；
 - Gmsh 类型 3：四边形。
 
-线单元及其他类型会被忽略。不要依赖二进制 MSH、MSH4 实体块或高阶单元格式。
+线单元及其他类型会被忽略。不支持二进制 MSH 和高阶单元。导入失败时返回非零值，请在合并前检查返回值。
 
 ### 8.4 导入时的最大四边形内角
 
